@@ -53,7 +53,7 @@ cargo run -p tidewave-cli -- \
 **Test the proxy configuration:**
 
 ```bash
-curl -k "https://localhost:9833/proxy?url=https://httpbin.org/get"
+curl -k -H "x-tidewave-proxy: true" "https://localhost:9833/proxy?url=https://httpbin.org/get"
 ```
 
 ### Tests

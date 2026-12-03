@@ -10,14 +10,17 @@
 //!
 //! ## Test Proxy Endpoint
 //!
+//! Proxy requests must include the `x-tidewave-proxy` header.
+//!
 //! Proxy a simple GET request:
 //! ```bash
-//! curl "http://localhost:9832/proxy?url=https://httpbin.org/get"
+//! curl -H "x-tidewave-proxy: true" \
+//!   "http://localhost:9832/proxy?url=https://httpbin.org/get"
 //! ```
 //!
 //! Proxy with custom headers:
 //! ```bash
-//! curl -H "X-Custom-Header: value" \
+//! curl -H "x-tidewave-proxy: true" -H "X-Custom-Header: value" \
 //!   "http://localhost:9832/proxy?url=https://httpbin.org/headers"
 //! ```
 //!
@@ -86,7 +89,7 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, Request};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -217,6 +220,7 @@ pub fn build_http_request(
             "accept-encoding",
             "content-encoding",
             "origin",
+            PROXY_REQUEST_HEADER,
         ]
         .contains(&key_str)
         {
@@ -1076,11 +1080,27 @@ pub async fn do_proxy(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+/// Header that must be present on every request to the /proxy endpoint.
+///
+/// Browsers cannot attach custom headers to navigations, iframes, or form
+/// submissions, and cross-origin requests that set them require a preflight,
+/// which is rejected by the origin check. This prevents other sites from
+/// loading arbitrary proxied content on the CLI origin.
+pub const PROXY_REQUEST_HEADER: &str = "x-tidewave-proxy";
+
 pub async fn proxy_handler(
     Query(params): Query<ProxyParams>,
     req: Request,
     client: Client,
 ) -> Result<Response<Body>, StatusCode> {
+    if !req.headers().contains_key(PROXY_REQUEST_HEADER) {
+        debug!(
+            "Rejected proxy request without {} header",
+            PROXY_REQUEST_HEADER
+        );
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     let target_url = params.url;
 
     // Ensure the URL is valid
@@ -1089,7 +1109,22 @@ pub async fn proxy_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    do_proxy(target_url, req, client).await
+    let mut response = do_proxy(target_url, req, client).await?;
+
+    // Proxied responses are only meant to be consumed via fetch. Should one
+    // ever be rendered, sandbox it into an opaque origin, so it has no access
+    // to the CLI origin, and disable content sniffing.
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+
+    Ok(response)
 }
 
 pub async fn client_proxy_handler(
