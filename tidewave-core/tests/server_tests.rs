@@ -130,6 +130,7 @@ async fn test_localhost_proxy_retry() {
             "http://127.0.0.1:{}/proxy?url=http://localhost:{}/about",
             port, port
         ))
+        .header("x-tidewave-proxy", "true")
         .send()
         .await
         .unwrap();
@@ -144,6 +145,7 @@ async fn test_localhost_proxy_retry() {
             "http://127.0.0.1:{}/proxy?url=http://tidewave-app-test.localhost:{}/about",
             port, port
         ))
+        .header("x-tidewave-proxy", "true")
         .send()
         .await
         .unwrap();
@@ -154,6 +156,88 @@ async fn test_localhost_proxy_retry() {
 
     // Shutdown the server
     shutdown_tx.send(()).ok();
+}
+
+#[tokio::test]
+async fn test_proxy_requires_header_and_sandboxes_response() {
+    let (port, shutdown_tx) = start_test_server(vec![]).await;
+    let (upstream_port, upstream_shutdown_tx) = start_html_echo_server().await;
+    let client = reqwest::Client::new();
+    let proxy_url = format!(
+        "http://127.0.0.1:{}/proxy?url=http://127.0.0.1:{}/page",
+        port, upstream_port
+    );
+
+    // Without the header, as in a browser navigation, the request is rejected
+    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+        let response = client.request(method, &proxy_url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    // With the header, the response is proxied and sandboxed
+    let response = client
+        .get(&proxy_url)
+        .header("x-tidewave-proxy", "true")
+        .header("x-custom", "value")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(headers["content-type"], "text/html");
+    assert_eq!(headers["content-security-policy"], "sandbox");
+    assert_eq!(headers.get_all("content-security-policy").iter().count(), 1);
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+
+    // The proxy header is not forwarded upstream, other headers are
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("x-tidewave-proxy"));
+    assert!(body.contains("x-custom: value"));
+
+    upstream_shutdown_tx.send(()).ok();
+    shutdown_tx.send(()).ok();
+}
+
+/// Start a server that responds with HTML listing the request headers,
+/// along with a permissive CSP that the proxy must override.
+async fn start_html_echo_server() -> (u16, oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+    tokio::spawn(async move {
+        use axum::body::Body;
+        use axum::http::HeaderMap;
+        use axum::response::Response;
+        use axum::{routing::get, Router};
+
+        let app = Router::new().route(
+            "/page",
+            get(|headers: HeaderMap| async move {
+                let body = headers
+                    .iter()
+                    .map(|(name, value)| format!("{}: {}", name, value.to_str().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                Response::builder()
+                    .header("content-type", "text/html")
+                    .header("content-security-policy", "default-src *")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        );
+
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                shutdown_rx.await.ok();
+            })
+            .await
+            .unwrap();
+    });
+
+    (port, shutdown_tx)
 }
 
 #[tokio::test]
