@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.0 (2026-12-03)
+
+* Require x-tidewave-proxy header on /proxy and sandbox responses, so proxy requests cannot be opened in browsers (thanks to @kta1kri for the report)
+
 ## v1.1.0 (2026-09-15)
 
 * Support content hash check on write endpoint
