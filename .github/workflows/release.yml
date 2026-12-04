@@ -245,6 +245,46 @@ jobs:
           echo "Verifying $app_path"
           spctl -a -t exec -vvv "$app_path"
 
+      # tauri-action notarizes the .app but not the .dmg wrapper, so we
+      # notarize and staple the DMG ourselves and replace the uploaded asset.
+      - name: Notarize and staple DMG (macos)
+        if: runner.os == 'macOS' && matrix.gui_target != ''
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          shopt -s nullglob
+          dmgs=(target/${{ matrix.gui_target }}/release/bundle/dmg/*.dmg)
+          if [[ ${#dmgs[@]} -ne 1 ]]; then
+            echo "Expected exactly one DMG, found: ${dmgs[*]}"
+            exit 1
+          fi
+          dmg_path="${dmgs[0]}"
+
+          case "${{ matrix.gui_target }}" in
+            aarch64-apple-darwin) arch="aarch64" ;;
+            x86_64-apple-darwin) arch="x64" ;;
+            *) echo "Unknown target ${{ matrix.gui_target }}"; exit 1 ;;
+          esac
+          asset_name="tidewave-app-${arch}.dmg"
+
+          echo "Notarizing $dmg_path"
+          xcrun notarytool submit "$dmg_path" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+
+          xcrun stapler staple "$dmg_path"
+          xcrun stapler validate "$dmg_path"
+          spctl -a -t open --context context:primary-signature -vvv "$dmg_path"
+
+          cp "$dmg_path" "$asset_name"
+          gh release upload --clobber "${{ needs.ensure-release.outputs.release-name }}" "$asset_name"
+
       - name: Build CLI binaries
         if: matrix.gui_target == ''
         shell: bash
