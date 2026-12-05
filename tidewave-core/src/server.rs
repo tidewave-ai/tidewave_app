@@ -950,6 +950,11 @@ async fn write_file_handler(
             file.write_all(content.as_bytes())
                 .await
                 .map_err(|e| WriteFileError::Other(e.kind().to_string()))?;
+            // tokio::fs::File completes writes in the background; flush to
+            // ensure the content is on disk before reporting success/mtime.
+            file.flush()
+                .await
+                .map_err(|e| WriteFileError::Other(e.kind().to_string()))?;
         } else {
             tokio::fs::write(&path, content)
                 .await
