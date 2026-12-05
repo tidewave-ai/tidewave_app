@@ -247,6 +247,8 @@ jobs:
 
       # tauri-action notarizes the .app but not the .dmg wrapper, so we
       # notarize and staple the DMG ourselves and replace the uploaded asset.
+      #
+      # Upstream issue: https://github.com/tauri-apps/tauri/issues/7533
       - name: Notarize and staple DMG (macos)
         if: runner.os == 'macOS' && matrix.gui_target != ''
         shell: bash
