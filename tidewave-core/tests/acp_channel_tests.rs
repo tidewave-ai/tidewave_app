@@ -413,7 +413,7 @@ async fn test_process_lifecycle_lock_is_not_removed_after_join() {
     assert_eq!(reply.payload.as_json()["status"], "ok");
 
     process_started.await.expect("Process failed to start");
-    assert!(state.process_lifecycle_locks.contains_key("test_acp:."));
+    assert!(state.process_lifecycle_locks.contains_key("test_acp:.:v1"));
 }
 
 /// Test that concurrent init requests from two clients only send one init to the process
@@ -666,7 +666,7 @@ async fn test_session_resume_rejects_in_flight_resume_for_inactive_session() {
         .expect("Expected join reply for client 2");
     assert_eq!(reply2.payload.as_json()["status"], "ok");
 
-    let process_key = "test_acp:.".to_string();
+    let process_key = "test_acp:.:v1".to_string();
     let process_state = state
         .processes
         .get(&process_key)
@@ -748,7 +748,7 @@ async fn test_late_resume_response_routes_to_reconnected_session() {
 
     process_started.await.expect("Process failed to start");
 
-    let process_key = "test_acp:.".to_string();
+    let process_key = "test_acp:.:v1".to_string();
     let process_state = state
         .processes
         .get(&process_key)
@@ -862,7 +862,7 @@ async fn test_late_successful_resume_response_does_not_claim_disconnected_channe
 
     process_started.await.expect("Process failed to start");
 
-    let process_key = "test_acp:.".to_string();
+    let process_key = "test_acp:.:v1".to_string();
     let process_state = state
         .processes
         .get(&process_key)
@@ -996,7 +996,7 @@ async fn test_late_failed_resume_response_does_not_remove_reconnected_session() 
 
     process_started.await.expect("Process failed to start");
 
-    let process_key = "test_acp:.".to_string();
+    let process_key = "test_acp:.:v1".to_string();
     let process_state = state
         .processes
         .get(&process_key)
@@ -1125,7 +1125,7 @@ async fn test_failed_resume_keeps_existing_inactive_session() {
 
     process_started.await.expect("Process failed to start");
 
-    let process_key = "test_acp:.".to_string();
+    let process_key = "test_acp:.:v1".to_string();
     let process_state = state
         .processes
         .get(&process_key)
@@ -1205,7 +1205,7 @@ async fn test_session_close_response_removes_lifecycle_lock() {
 
     process_started.await.expect("Process failed to start");
 
-    let process_key = "test_acp:.".to_string();
+    let process_key = "test_acp:.:v1".to_string();
     let process_state = state
         .processes
         .get(&process_key)
@@ -1292,7 +1292,7 @@ async fn test_late_session_new_response_does_not_claim_disconnected_channel() {
 
     process_started.await.expect("Process failed to start");
 
-    let process_key = "test_acp:.".to_string();
+    let process_key = "test_acp:.:v1".to_string();
     let process_state = state
         .processes
         .get(&process_key)
@@ -1395,7 +1395,7 @@ fn claude_agent_capabilities() -> Value {
     })
 }
 
-/// Joins a channel and drives initialize with the given agentCapabilities.
+/// Joins a channel and drives a v1 initialize with the given agentCapabilities.
 /// Returns the process state and the socket handles.
 async fn setup_initialized_channel(
     state: &AcpChannelState,
@@ -1403,11 +1403,35 @@ async fn setup_initialized_channel(
     test_stdout: &mut DuplexStream,
     process_started: tokio::sync::oneshot::Receiver<()>,
     agent_capabilities: Value,
-) -> (
-    Arc<ProcessState>,
-    futures::channel::mpsc::UnboundedSender<Result<axum::extract::ws::Message, axum::Error>>,
-    futures::channel::mpsc::UnboundedReceiver<axum::extract::ws::Message>,
-) {
+) -> (Arc<ProcessState>, TestSocketIn, TestSocketOut) {
+    setup_initialized_channel_with(
+        state,
+        test_stdin,
+        test_stdout,
+        process_started,
+        spawn_opts(),
+        "test_acp:.:v1",
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": agent_capabilities
+        }),
+    )
+    .await
+}
+
+/// Joins a channel with `join_opts` and drives initialize, which the agent
+/// answers with `init_result`. The initialize request asks for the
+/// `protocolVersion` of `init_result`. Returns the process state and the
+/// socket handles.
+async fn setup_initialized_channel_with(
+    state: &AcpChannelState,
+    test_stdin: &mut DuplexStream,
+    test_stdout: &mut DuplexStream,
+    process_started: tokio::sync::oneshot::Receiver<()>,
+    join_opts: Value,
+    process_key: &str,
+    init_result: Value,
+) -> (Arc<ProcessState>, TestSocketIn, TestSocketOut) {
     let ws_state = WsState::new().with_acp_state(state.clone());
     let (out_tx, mut out_rx, in_tx, in_rx) = create_fake_phoenix_socket();
 
@@ -1415,7 +1439,7 @@ async fn setup_initialized_channel(
         unit_testable_ws_handler(out_tx, in_rx, ws_state, uuid::Uuid::new_v4()).await;
     });
 
-    let join_msg = PhxMessage::new("acp:test", "phx_join", spawn_opts())
+    let join_msg = PhxMessage::new("acp:test", "phx_join", join_opts)
         .with_ref("1")
         .with_join_ref("j1");
     send_phoenix_msg(&in_tx, &join_msg);
@@ -1428,7 +1452,7 @@ async fn setup_initialized_channel(
 
     let process_state = state
         .processes
-        .get("test_acp:.")
+        .get(process_key)
         .expect("Expected process to exist")
         .clone();
 
@@ -1436,7 +1460,7 @@ async fn setup_initialized_channel(
         "jsonrpc": "2.0",
         "id": 0,
         "method": "initialize",
-        "params": {}
+        "params": { "protocolVersion": init_result["protocolVersion"] }
     });
     let push_msg = PhxMessage::new("acp:test", "jsonrpc", init_request)
         .with_ref("2")
@@ -1449,10 +1473,7 @@ async fn setup_initialized_channel(
         &json!({
             "jsonrpc": "2.0",
             "id": init_req["id"],
-            "result": {
-                "protocolVersion": 1,
-                "agentCapabilities": agent_capabilities
-            }
+            "result": init_result
         }),
     )
     .await;
@@ -1781,6 +1802,433 @@ async fn test_same_session_id_routes_within_each_process() {
 }
 
 // ============================================================================
+// ACP v2
+// ============================================================================
+
+/// A process uses the version negotiated by its first initialize, so v1 and
+/// v2 clients of the same agent get separate processes, and initialize must
+/// request the version the channel joined with.
+#[tokio::test]
+async fn test_protocol_version_separates_processes() {
+    let (starter, mut processes_rx) = create_multi_process_starter();
+    let state = AcpChannelState::with_process_starter(starter);
+
+    let (out_tx1, mut out_rx1, in_tx1, in_rx1) = create_fake_phoenix_socket();
+    let (out_tx2, mut out_rx2, in_tx2, in_rx2) = create_fake_phoenix_socket();
+    let ws_state1 = WsState::new().with_acp_state(state.clone());
+    let ws_state2 = WsState::new().with_acp_state(state.clone());
+
+    tokio::spawn(async move {
+        unit_testable_ws_handler(out_tx1, in_rx1, ws_state1, uuid::Uuid::new_v4()).await;
+    });
+    tokio::spawn(async move {
+        unit_testable_ws_handler(out_tx2, in_rx2, ws_state2, uuid::Uuid::new_v4()).await;
+    });
+
+    let join_v1 = PhxMessage::new("acp:test", "phx_join", spawn_opts())
+        .with_ref("1")
+        .with_join_ref("j1");
+    send_phoenix_msg(&in_tx1, &join_v1);
+    let reply = recv_phoenix_msg(&mut out_rx1)
+        .await
+        .expect("Expected join reply");
+    assert_eq!(reply.payload.as_json()["status"], "ok");
+    let mut process_v1 = processes_rx.recv().await.expect("Expected v1 process");
+
+    let join_v2 = PhxMessage::new("acp:test", "phx_join", v2_spawn_opts())
+        .with_ref("1")
+        .with_join_ref("j1");
+    send_phoenix_msg(&in_tx2, &join_v2);
+    let reply = recv_phoenix_msg(&mut out_rx2)
+        .await
+        .expect("Expected join reply");
+    assert_eq!(reply.payload.as_json()["status"], "ok");
+    let mut process_v2 = processes_rx.recv().await.expect("Expected v2 process");
+
+    assert!(state.processes.contains_key("test_acp:.:v1"));
+    assert!(state.processes.contains_key("test_acp:.:v2"));
+
+    // An initialize for another version than the channel's is rejected
+    // without reaching the agent.
+    send_jsonrpc(
+        &in_tx2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init_wrong",
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        }),
+    );
+    let response = recv_jsonrpc(&mut out_rx2).await;
+    assert_eq!(response["id"], "init_wrong");
+    assert_eq!(response["error"]["code"], -32602);
+    assert!(
+        tokio::time::timeout(
+            tokio::time::Duration::from_millis(100),
+            read_json_line(&mut process_v2.stdout)
+        )
+        .await
+        .is_err(),
+        "A mismatched initialize must not reach the agent"
+    );
+
+    send_jsonrpc(
+        &in_tx2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init_v2",
+            "method": "initialize",
+            "params": { "protocolVersion": 2 }
+        }),
+    );
+    let init_req = read_json_line(&mut process_v2.stdout).await;
+    assert_eq!(init_req["params"]["protocolVersion"], 2);
+    write_json_line(
+        &mut process_v2.stdin,
+        &json!({ "jsonrpc": "2.0", "id": init_req["id"], "result": v2_init_result() }),
+    )
+    .await;
+    let response = recv_jsonrpc(&mut out_rx2).await;
+    assert_eq!(response["id"], "init_v2");
+    assert_eq!(response["result"]["protocolVersion"], 2);
+
+    // The v1 client gets its own initialize, not the cached v2 response.
+    send_jsonrpc(
+        &in_tx1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init_v1",
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        }),
+    );
+    let init_req = read_json_line(&mut process_v1.stdout).await;
+    assert_eq!(init_req["params"]["protocolVersion"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_disconnect_reaps_v2_session_with_close() {
+    let (starter, mut test_stdin, mut test_stdout, process_started) = create_fake_process_starter();
+    let state = AcpChannelState::with_process_starter(starter);
+
+    let (process_state, in_tx, mut out_rx) = setup_initialized_channel_with(
+        &state,
+        &mut test_stdin,
+        &mut test_stdout,
+        process_started,
+        v2_spawn_opts(),
+        "test_acp:.:v2",
+        v2_init_result(),
+    )
+    .await;
+
+    let capabilities = process_state
+        .init_state
+        .capabilities()
+        .await
+        .expect("Expected init to be complete");
+    assert!(capabilities.supports_resuming);
+    assert!(capabilities.supports_session_close);
+
+    create_session_on_channel(
+        &process_state,
+        &mut test_stdin,
+        &mut test_stdout,
+        &in_tx,
+        &mut out_rx,
+        "sess_v2",
+    )
+    .await;
+
+    drop(in_tx);
+
+    let reap_request = tokio::time::timeout(
+        tokio::time::Duration::from_secs(60),
+        read_json_line(&mut test_stdout),
+    )
+    .await
+    .expect("Expected the reaper to send a message to the process after the grace period");
+
+    assert_eq!(
+        reap_request["method"], "session/close",
+        "v2 agents support session/close through capabilities.session, got: {}",
+        reap_request
+    );
+    assert_eq!(reap_request["params"]["sessionId"], "sess_v2");
+}
+
+/// Child sessions carry their own sessionId. The proxy buffers and routes
+/// their messages with the root session, also for nested children, and
+/// replays them when a client reconnects.
+#[tokio::test]
+async fn test_subagent_messages_route_and_replay_with_root_session() {
+    let (starter, mut test_stdin, mut test_stdout, process_started) = create_fake_process_starter();
+    let state = AcpChannelState::with_process_starter(starter);
+
+    let (process_state, in_tx, mut out_rx) = setup_initialized_channel_with(
+        &state,
+        &mut test_stdin,
+        &mut test_stdout,
+        process_started,
+        v2_spawn_opts(),
+        "test_acp:.:v2",
+        v2_init_result(),
+    )
+    .await;
+    create_session_on_channel(
+        &process_state,
+        &mut test_stdin,
+        &mut test_stdout,
+        &in_tx,
+        &mut out_rx,
+        "sess_root",
+    )
+    .await;
+
+    let agent_messages = [
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_root",
+                "update": { "sessionUpdate": "subagent_update", "sessionId": "sess_child" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_child",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg_1",
+                    "content": { "type": "text", "text": "Exploring" }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_child",
+                "update": { "sessionUpdate": "subagent_update", "sessionId": "sess_grandchild" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "session/request_permission",
+            "params": { "sessionId": "sess_grandchild", "title": "Run tests" }
+        }),
+    ];
+
+    for message in &agent_messages {
+        write_json_line(&mut test_stdin, message).await;
+        let received = recv_jsonrpc(&mut out_rx).await;
+        assert_eq!(
+            received["params"]["sessionId"],
+            message["params"]["sessionId"]
+        );
+    }
+
+    assert_eq!(
+        process_state.root_session_id("sess_child").await,
+        "sess_root"
+    );
+    assert_eq!(
+        process_state.root_session_id("sess_grandchild").await,
+        "sess_root"
+    );
+
+    // Reconnect: the new channel loads the root session and receives the
+    // buffered child messages in order.
+    drop(in_tx);
+    assert!(wait_for_inactive_session(&process_state, "sess_root").await);
+
+    let ws_state = WsState::new().with_acp_state(state.clone());
+    let (out_tx, mut out_rx, in_tx, in_rx) = create_fake_phoenix_socket();
+    tokio::spawn(async move {
+        unit_testable_ws_handler(out_tx, in_rx, ws_state, uuid::Uuid::new_v4()).await;
+    });
+    let join_msg = PhxMessage::new("acp:test", "phx_join", v2_spawn_opts())
+        .with_ref("1")
+        .with_join_ref("j1");
+    send_phoenix_msg(&in_tx, &join_msg);
+    let reply = recv_phoenix_msg(&mut out_rx)
+        .await
+        .expect("Expected join reply");
+    assert_eq!(reply.payload.as_json()["status"], "ok");
+
+    send_jsonrpc(
+        &in_tx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "load_1",
+            "method": "_tidewave.ai/session/load",
+            "params": { "sessionId": "sess_root", "latestId": "" }
+        }),
+    );
+
+    for message in &agent_messages {
+        let replayed = recv_jsonrpc(&mut out_rx).await;
+        assert_eq!(
+            replayed["params"]["sessionId"],
+            message["params"]["sessionId"]
+        );
+        assert_eq!(replayed["method"], message["method"]);
+    }
+    let load_response = recv_jsonrpc(&mut out_rx).await;
+    assert_eq!(load_response["id"], "load_1");
+    assert!(load_response["error"].is_null());
+
+    // Closing the root session forgets its children.
+    send_jsonrpc(
+        &in_tx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "close_1",
+            "method": "session/close",
+            "params": { "sessionId": "sess_root" }
+        }),
+    );
+    let close_req = read_json_line(&mut test_stdout).await;
+    assert_eq!(close_req["method"], "session/close");
+    write_json_line(
+        &mut test_stdin,
+        &json!({ "jsonrpc": "2.0", "id": close_req["id"], "result": {} }),
+    )
+    .await;
+    let close_response = recv_jsonrpc(&mut out_rx).await;
+    assert_eq!(close_response["id"], "close_1");
+
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(500);
+    while process_state.root_session_id("sess_child").await != "sess_child" {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Child sessions should be forgotten when the root session closes"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// The agent withdraws a pending session-scoped request with
+/// `$/cancel_request`, which has no sessionId. The proxy buffers and routes
+/// it with the request's session. A cancel for an answered request falls
+/// back to the previous behavior and goes to every client unbuffered.
+#[tokio::test]
+async fn test_agent_cancel_request_routes_with_request_session() {
+    let (starter, mut test_stdin, mut test_stdout, process_started) = create_fake_process_starter();
+    let state = AcpChannelState::with_process_starter(starter);
+
+    let (process_state, in_tx, mut out_rx) = setup_initialized_channel_with(
+        &state,
+        &mut test_stdin,
+        &mut test_stdout,
+        process_started,
+        v2_spawn_opts(),
+        "test_acp:.:v2",
+        v2_init_result(),
+    )
+    .await;
+    create_session_on_channel(
+        &process_state,
+        &mut test_stdin,
+        &mut test_stdout,
+        &in_tx,
+        &mut out_rx,
+        "sess_1",
+    )
+    .await;
+
+    write_json_line(
+        &mut test_stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "perm_1",
+            "method": "session/request_permission",
+            "params": { "sessionId": "sess_1", "title": "Edit file" }
+        }),
+    )
+    .await;
+    let request = recv_jsonrpc(&mut out_rx).await;
+    assert_eq!(request["id"], "perm_1");
+
+    write_json_line(
+        &mut test_stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel_request",
+            "params": { "requestId": "perm_1" }
+        }),
+    )
+    .await;
+    let cancel = recv_jsonrpc(&mut out_rx).await;
+    assert_eq!(cancel["method"], "$/cancel_request");
+    assert_eq!(cancel["params"]["requestId"], "perm_1");
+    assert!(
+        cancel["params"]["_meta"]["tidewave.ai/notificationId"].is_string(),
+        "A routed cancel is buffered with a notification ID, got: {}",
+        cancel
+    );
+
+    let session_state = process_state.session_state("sess_1").await.unwrap();
+    let buffered: Vec<Value> = session_state
+        .message_buffer
+        .read()
+        .await
+        .iter()
+        .map(|buffered| serde_json::to_value(&buffered.message).unwrap())
+        .collect();
+    let methods: Vec<&Value> = buffered.iter().map(|message| &message["method"]).collect();
+    assert_eq!(
+        methods,
+        vec!["session/request_permission", "$/cancel_request"],
+        "The cancel must be buffered after the request it withdraws"
+    );
+    assert!(process_state.pending_agent_requests.is_empty());
+
+    // A request the client answered is no longer pending.
+    write_json_line(
+        &mut test_stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "perm_2",
+            "method": "session/request_permission",
+            "params": { "sessionId": "sess_1", "title": "Run command" }
+        }),
+    )
+    .await;
+    let request = recv_jsonrpc(&mut out_rx).await;
+    assert_eq!(request["id"], "perm_2");
+
+    send_jsonrpc(
+        &in_tx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "perm_2",
+            "result": { "outcome": { "outcome": "cancelled" } }
+        }),
+    );
+    let forwarded = read_json_line(&mut test_stdout).await;
+    assert_eq!(forwarded["id"], "perm_2");
+    assert!(process_state.pending_agent_requests.is_empty());
+
+    write_json_line(
+        &mut test_stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel_request",
+            "params": { "requestId": "perm_2" }
+        }),
+    )
+    .await;
+    let cancel = recv_jsonrpc(&mut out_rx).await;
+    assert_eq!(cancel["params"]["requestId"], "perm_2");
+    assert!(cancel["params"]["_meta"].is_null());
+    assert_eq!(session_state.message_buffer.read().await.len(), 3);
+}
+
+// ============================================================================
 // Helpers
 // ============================================================================
 
@@ -1944,9 +2392,48 @@ async fn wait_for_inactive_session(process_state: &ProcessState, session_id: &st
     }
 }
 
+type TestSocketIn =
+    futures::channel::mpsc::UnboundedSender<Result<axum::extract::ws::Message, axum::Error>>;
+type TestSocketOut = futures::channel::mpsc::UnboundedReceiver<axum::extract::ws::Message>;
+
 /// Helper to create spawn options for channel join
 fn spawn_opts() -> Value {
     spawn_opts_with_command("test_acp")
+}
+
+fn v2_spawn_opts() -> Value {
+    json!({
+        "command": "test_acp",
+        "env": {},
+        "cwd": ".",
+        "protocol_version": 2
+    })
+}
+
+/// A v2 initialize result with the session baseline.
+fn v2_init_result() -> Value {
+    json!({
+        "protocolVersion": 2,
+        "info": { "name": "test-agent", "version": "1.0.0" },
+        "capabilities": { "session": {} }
+    })
+}
+
+/// Sends a JSON-RPC message on a channel joined as `acp:test` with join ref `j1`.
+fn send_jsonrpc(in_tx: &TestSocketIn, payload: Value) {
+    let push_msg = PhxMessage::new("acp:test", "jsonrpc", payload)
+        .with_ref("9")
+        .with_join_ref("j1");
+    send_phoenix_msg(in_tx, &push_msg);
+}
+
+/// Receives the next JSON-RPC message pushed to a channel.
+async fn recv_jsonrpc(out_rx: &mut TestSocketOut) -> Value {
+    wait_for_event(out_rx, "jsonrpc", 500)
+        .await
+        .expect("Expected a jsonrpc message")
+        .payload
+        .into_json()
 }
 
 fn spawn_opts_with_command(command: &str) -> Value {
