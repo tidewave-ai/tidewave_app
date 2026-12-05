@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 
 [profile.dev]
 # Full debuginfo makes target/debug grow to tens of GBs across rebuilds.

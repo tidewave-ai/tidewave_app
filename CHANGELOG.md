@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.1 (2026-12-05)
+
+* Notarize and staple macOS DMGs
+
 ## v1.2.0 (2026-12-03)
 
 * Require x-tidewave-proxy header on /proxy and sandbox responses, so proxy requests cannot be opened in browsers (thanks to @kta1kri for the report)
