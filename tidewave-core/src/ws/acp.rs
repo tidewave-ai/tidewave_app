@@ -14,7 +14,24 @@ to support a "_tidewave.ai/session/load" request for loading chats that
 are still active on the agent side.
 
 We start an agent when joining the channel - checking if there's not
-already an existing process for the given command/cwd combination.
+already an existing process for the given command/cwd/protocol_version
+combination. An agent process speaks the ACP version negotiated by its first
+`initialize`, so clients requesting different versions get separate
+processes, and `initialize` must request the version the channel joined with.
+
+The proxy supports ACP v1 and v2. Two behaviors need routing beyond the
+sessionId of a message:
+
+* Child (subagent) sessions. The agent announces a child with a
+  `subagent_update` on its parent session. Messages for the child carry the
+  child's sessionId, and are buffered and routed with the root session.
+
+* `$/cancel_request` from the agent. It withdraws a pending request, such as
+  a permission request, by request ID only. For a session-scoped request, the
+  cancel is buffered and routed with the request's session, so a client that
+  reconnects receives the request and then its cancellation.
+
+Known v2 gaps are marked `TODO(acp-v2)`.
 
 An overview of our protocol extensions:
 
@@ -190,6 +207,24 @@ pub struct TidewaveSpawnOptions {
     pub cwd: String,
     #[serde(default)]
     pub wsl_distro: Option<String>,
+    /// The ACP protocol version the client requests in `initialize`.
+    ///
+    /// An agent process speaks the version negotiated by its first
+    /// `initialize`, and later clients receive the cached response. Processes
+    /// are therefore keyed by this version, so v1 and v2 clients never share
+    /// a process. Clients that don't send it get version 1.
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u16,
+}
+
+fn default_protocol_version() -> u16 {
+    1
+}
+
+impl TidewaveSpawnOptions {
+    pub fn process_key(&self) -> ProcessKey {
+        format!("{}:{}:v{}", self.command, self.cwd, self.protocol_version)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,7 +306,7 @@ pub type ProcessStarterFn = Arc<
 // ============================================================================
 
 pub type ChannelId = Uuid;
-pub type ProcessKey = String; // command + cwd
+pub type ProcessKey = String; // command + cwd + protocol version
 pub type SessionId = String;
 pub type NotificationId = String;
 
@@ -319,6 +354,16 @@ pub struct ProcessState {
 
     /// Sessions owned by this ACP process.
     pub sessions: RwLock<HashMap<SessionId, SessionEntry>>,
+    /// Child (subagent) sessions, mapped to the root session in `sessions`
+    /// that owns them. The agent announces a child with a `subagent_update`
+    /// on its parent. Messages for a child are buffered and routed with its
+    /// root session. Lock order: take `sessions` before this lock.
+    pub child_sessions: RwLock<HashMap<SessionId, SessionId>>,
+    /// Session-scoped agent requests that are waiting for a client response,
+    /// mapped to the root session they were routed to. Used to route the
+    /// agent's `$/cancel_request` for such a request, which carries no
+    /// sessionId.
+    pub pending_agent_requests: DashMap<Value, SessionId>,
     /// Locks to prevent races between session/close and session reconnect.
     pub session_lifecycle_locks: RwLock<HashMap<SessionId, Arc<Mutex<()>>>>,
 
@@ -373,12 +418,15 @@ pub struct InitComplete {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AgentCapabilities {
-    /// Whether the agent supports resuming sessions (loadSession, session.fork,
-    /// or session.resume in agentCapabilities).
+    /// Whether the agent supports resuming sessions. In v1: loadSession,
+    /// sessionCapabilities.fork, or sessionCapabilities.resume. In v2:
+    /// capabilities.session, which requires session/resume.
     /// When true, the process can be stopped on inactivity since sessions
     /// can be restored after a restart.
     pub supports_resuming: bool,
-    /// Whether the agent supports session/close (session.close in agentCapabilities).
+    /// Whether the agent supports session/close. In v1:
+    /// sessionCapabilities.close. In v2: capabilities.session, which requires
+    /// session/close.
     /// When true, on disconnect we send session/close instead of session/cancel,
     /// and remove the session state entirely.
     pub supports_session_close: bool,
@@ -443,6 +491,8 @@ impl ProcessState {
             next_proxy_id: AtomicU64::new(1),
             inflight_requests: DashMap::new(),
             sessions: RwLock::new(HashMap::new()),
+            child_sessions: RwLock::new(HashMap::new()),
+            pending_agent_requests: DashMap::new(),
             session_lifecycle_locks: RwLock::new(HashMap::new()),
             init_state: InitState::new(),
             stdout_buffer: RwLock::new(Vec::new()),
@@ -637,10 +687,50 @@ impl ProcessState {
 
     pub async fn remove_session(&self, session_id: &str) {
         self.sessions.write().await.remove(session_id);
+        self.forget_session_routes(session_id).await;
         self.session_lifecycle_locks
             .write()
             .await
             .remove(session_id);
+    }
+
+    /// Returns the root session that routes messages for `session_id`: the
+    /// owning root for a child session, otherwise `session_id` itself.
+    pub async fn root_session_id(&self, session_id: &str) -> SessionId {
+        self.child_sessions
+            .read()
+            .await
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| session_id.to_string())
+    }
+
+    /// Registers `child` as a child session of the session that announced it.
+    /// The announcing session can be a child itself, so the child maps to the
+    /// root of the announcing session.
+    ///
+    /// Does nothing when the root is unknown, or when `child` is a root
+    /// session itself.
+    pub async fn register_child_session(&self, child: SessionId, announced_by: &str) {
+        let root = self.root_session_id(announced_by).await;
+        let sessions = self.sessions.read().await;
+
+        if !sessions.contains_key(&root) || sessions.contains_key(&child) {
+            return;
+        }
+
+        self.child_sessions.write().await.insert(child, root);
+    }
+
+    /// Drops the child sessions and pending agent requests of a removed root
+    /// session.
+    async fn forget_session_routes(&self, session_id: &str) {
+        self.child_sessions
+            .write()
+            .await
+            .retain(|_, root| root != session_id);
+        self.pending_agent_requests
+            .retain(|_, root| root != session_id);
     }
 
     pub async fn remove_session_if_unowned_or_owned_by(
@@ -663,6 +753,7 @@ impl ProcessState {
         };
 
         if should_remove {
+            self.forget_session_routes(session_id).await;
             self.session_lifecycle_locks
                 .write()
                 .await
@@ -914,7 +1005,7 @@ pub async fn init(
     // Store the sender for this channel
     state.channel_senders.insert(channel_id, sender);
     // Generate process key and start/reuse process
-    let process_key = format!("{}:{}", &spawn_opts.command, &spawn_opts.cwd);
+    let process_key = spawn_opts.process_key();
 
     // Acquire or create a lock for this process_key
     let lock = state
@@ -1341,6 +1432,27 @@ async fn handle_initialize_request(
     // Process was already started during channel join
     let process_state = ensure_process(state, process_key)?;
 
+    // The process (and its cached initialize response) belongs to the protocol
+    // version the channel joined with, so the request must ask for the same one.
+    let channel_version = process_state.spawn_opts.protocol_version;
+    if let Some(requested) = requested_protocol_version(request) {
+        if requested != u64::from(channel_version) {
+            send_error_response(
+                state,
+                channel_id,
+                &request.id,
+                JsonRpcError {
+                    code: -32602,
+                    message: format!(
+                        "initialize requests protocol version {requested}, but the channel was joined with protocol_version {channel_version}. Join with the version you initialize with."
+                    ),
+                    data: None,
+                },
+            );
+            return Ok(());
+        }
+    }
+
     let proxy_id = process_state.generate_proxy_id();
 
     match process_state.init_state.begin(proxy_id.clone()).await {
@@ -1651,7 +1763,12 @@ async fn forward_request_to_process(
     pending: Option<PendingRequest>,
 ) -> Result<()> {
     let process_state = ensure_process(state, process_key)?;
-    let session_id = extract_session_id_from_request(request);
+    // Track a request for a child session (such as tool_call/cancel) with its
+    // root session, which receives the response if the channel disconnects.
+    let session_id = match extract_session_id_from_request(request) {
+        Some(session_id) => Some(process_state.root_session_id(&session_id).await),
+        None => None,
+    };
 
     let proxy_id =
         process_state.map_client_id_to_proxy(channel_id, request.id.clone(), session_id, pending);
@@ -1679,6 +1796,12 @@ async fn handle_client_notification(
         "_tidewave.ai/ack" => {
             handle_ack_notification(state, channel_id, notification, process_key).await
         }
+        // TODO(acp-v2): a client's `$/cancel_request` names the client's
+        // request ID, but the agent knows the request by its proxy ID. Find
+        // the request in `inflight_requests` by channel and client ID, put the
+        // proxy ID in `requestId`, and drop the cancel if there is no match
+        // (the request was answered). The browser does not send it yet. It
+        // will need it to withdraw a queued v2 prompt.
         _ => forward_notification_to_process(state, notification, process_key).await,
     }
 }
@@ -1734,6 +1857,10 @@ async fn forward_response_to_process(
     process_key: &ProcessKey,
 ) -> Result<()> {
     let process_state = ensure_process(state, process_key)?;
+
+    // The agent request is answered, so a later `$/cancel_request` for it no
+    // longer needs routing.
+    process_state.pending_agent_requests.remove(&response.id);
 
     // Forward response directly (no ID mapping needed for process -> client -> process flow)
     process_state
@@ -1897,6 +2024,8 @@ async fn start_acp_process(process_state: Arc<ProcessState>, state: AcpChannelSt
 
         let sessions_to_remove = process_state_exit.sessions.read().await.len();
         process_state_exit.sessions.write().await.clear();
+        process_state_exit.child_sessions.write().await.clear();
+        process_state_exit.pending_agent_requests.clear();
         process_state_exit
             .session_lifecycle_locks
             .write()
@@ -2320,63 +2449,176 @@ async fn handle_process_notification_or_request(
     message: JsonRpcMessage,
 ) -> Result<()> {
     // Handle requests/notifications from process - route by sessionId
-    let session_id = extract_session_id_from_message(&message);
-
-    if let Some(session_id) = session_id {
-        if let Some(session_state) = process_state.session_state(&session_id).await {
-            // Add notification ID if this is a notification
-            let mut routed_message = message.clone();
-            let buffer_id = if let JsonRpcMessage::Notification(ref mut n) = routed_message {
-                let notif_id = session_state.generate_notification_id();
-                inject_notification_id(n, notif_id.clone());
-                notif_id
-            } else {
-                // For requests/responses, use their existing ID converted to string
-                match &routed_message {
-                    JsonRpcMessage::Request(req) => req.id.to_string(),
-                    JsonRpcMessage::Response(resp) => resp.id.to_string(),
-                    _ => unreachable!(),
-                }
-            };
-
-            let _buffer_id = session_state
-                .add_to_buffer(routed_message.clone(), buffer_id)
+    if let Some(session_id) = extract_session_id_from_message(&message) {
+        // A subagent_update on a session announces a child session. Register
+        // the child first, so that its own messages find their root session.
+        if let Some(child_session_id) = extract_announced_child_session_id(&message) {
+            process_state
+                .register_child_session(child_session_id, &session_id)
                 .await;
+        }
 
-            // Route to appropriate WebSocket based on session_id
-            if let Some(channel_id) = process_state.session_channel(&session_id).await {
-                if let Some(sender) = state.channel_senders.get(&channel_id) {
-                    push_jsonrpc(&sender, &routed_message);
-                }
-            }
-        } else {
+        let root_session_id = process_state.root_session_id(&session_id).await;
+
+        // TODO(acp-v2): v2 agents may send updates for a new session before
+        // the `session/new` or `session/fork` response names it, and we drop
+        // them here. While such a request is in flight, hold messages for
+        // unknown sessions. Once the response registers the session, forward
+        // the response, then buffer and send the held messages, so the client
+        // knows the session when they arrive. Resume and load are not
+        // affected, because we register their session before forwarding.
+        if !route_to_session(process_state, state, message, &root_session_id).await {
             warn!("Session not found for sessionId: {}", session_id);
         }
-    } else {
-        // No sessionId: forward to every client connected to this process.
-        debug!(
-            "Message from process missing sessionId, forwarding to all connected clients: {:?}",
-            message
-        );
 
-        for channel_id in process_state.connected_channels().await {
-            if let Some(sender) = state.channel_senders.get(&channel_id) {
-                push_jsonrpc(&sender, &message);
-            }
+        return Ok(());
+    }
+
+    // The agent withdraws a session-scoped request with `$/cancel_request`,
+    // which names the request but not its session. Route the cancel with the
+    // request's session, so that it is buffered after the request and a
+    // reconnecting client learns that the buffered request is gone.
+    if let Some(root_session_id) = take_cancelled_agent_request_session(process_state, &message) {
+        if route_to_session(process_state, state, message.clone(), &root_session_id).await {
+            return Ok(());
+        }
+    }
+
+    // TODO(acp-v2): an `elicitation/create` scoped to a request names the
+    // proxy ID of a client request in `requestId`, and has no sessionId. Look
+    // the request up in `inflight_requests`, put the client ID in
+    // `requestId`, and send the elicitation only to that request's channel.
+    // Record it in `pending_agent_requests` so that the agent's
+    // `$/cancel_request` follows it. Answer `{"action":"cancel"}` when the
+    // client request is no longer in flight.
+
+    // No sessionId: forward to every client connected to this process.
+    debug!(
+        "Message from process missing sessionId, forwarding to all connected clients: {:?}",
+        message
+    );
+
+    for channel_id in process_state.connected_channels().await {
+        if let Some(sender) = state.channel_senders.get(&channel_id) {
+            push_jsonrpc(&sender, &message);
         }
     }
 
     Ok(())
 }
 
+/// Buffers an agent message for a root session and forwards it to the channel
+/// that owns the session, if any. Returns false if the session is unknown.
+///
+/// Notifications get a `tidewave.ai/notificationId`. Requests are recorded as
+/// pending until the client responds, so that a `$/cancel_request` for them
+/// can be routed to the same session.
+async fn route_to_session(
+    process_state: &ProcessState,
+    state: &AcpChannelState,
+    mut message: JsonRpcMessage,
+    root_session_id: &str,
+) -> bool {
+    let Some(session_state) = process_state.session_state(root_session_id).await else {
+        return false;
+    };
+
+    let buffer_id = match &mut message {
+        JsonRpcMessage::Notification(notification) => {
+            let notif_id = session_state.generate_notification_id();
+            inject_notification_id(notification, notif_id.clone());
+            notif_id
+        }
+        // For requests/responses, use their existing ID converted to string
+        JsonRpcMessage::Request(request) => {
+            process_state
+                .pending_agent_requests
+                .insert(request.id.clone(), root_session_id.to_string());
+            request.id.to_string()
+        }
+        JsonRpcMessage::Response(response) => response.id.to_string(),
+    };
+
+    session_state
+        .add_to_buffer(message.clone(), buffer_id)
+        .await;
+
+    // Route to appropriate WebSocket based on session_id
+    if let Some(channel_id) = process_state.session_channel(root_session_id).await {
+        if let Some(sender) = state.channel_senders.get(&channel_id) {
+            push_jsonrpc(&sender, &message);
+        }
+    }
+
+    true
+}
+
+/// For the agent's `$/cancel_request` of a pending session-scoped request,
+/// removes the request from the pending requests and returns its root session.
+fn take_cancelled_agent_request_session(
+    process_state: &ProcessState,
+    message: &JsonRpcMessage,
+) -> Option<SessionId> {
+    let JsonRpcMessage::Notification(notification) = message else {
+        return None;
+    };
+
+    if notification.method != "$/cancel_request" {
+        return None;
+    }
+
+    let request_id = notification.params.as_ref()?.get("requestId")?;
+
+    process_state
+        .pending_agent_requests
+        .remove(request_id)
+        .map(|(_, session_id)| session_id)
+}
+
 // ============================================================================
 // Utility Functions
 // ============================================================================
 
-/// Check if the agent supports resuming sessions by examining agentCapabilities
-/// in the init response. Checks for loadSession, sessionCapabilities.fork,
-/// or sessionCapabilities.resume.
+/// The `protocolVersion` an `initialize` request asks for, if it has one.
+fn requested_protocol_version(request: &JsonRpcRequest) -> Option<u64> {
+    request
+        .params
+        .as_ref()
+        .and_then(|params| params.get("protocolVersion"))
+        .and_then(Value::as_u64)
+}
+
+/// For an init response that negotiated ACP v2 or later, whether the agent
+/// advertises `capabilities.session`. Returns `None` for v1 responses.
+///
+/// In v2, advertising `capabilities.session` requires the baseline session
+/// methods, which include `session/resume` and `session/close`. v2 has no
+/// separate markers for them.
+fn v2_session_support(response: &JsonRpcResponse) -> Option<bool> {
+    let result = response.result.as_ref()?;
+    let version = result.get("protocolVersion").and_then(Value::as_u64)?;
+
+    if version < 2 {
+        return None;
+    }
+
+    Some(
+        result
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.get("session"))
+            .is_some_and(Value::is_object),
+    )
+}
+
+/// Check if the agent supports resuming sessions by examining the init response.
+///
+/// For v2, see `v2_session_support`. For v1, checks agentCapabilities for
+/// loadSession, sessionCapabilities.fork, or sessionCapabilities.resume.
 fn check_supports_resuming(response: &JsonRpcResponse) -> bool {
+    if let Some(supported) = v2_session_support(response) {
+        return supported;
+    }
+
     let caps = response
         .result
         .as_ref()
@@ -2403,9 +2645,15 @@ fn check_supports_resuming(response: &JsonRpcResponse) -> bool {
     false
 }
 
-/// Check if the agent supports session/close by examining agentCapabilities
-/// in the init response. Checks for sessionCapabilities.close.
+/// Check if the agent supports session/close by examining the init response.
+///
+/// For v2, see `v2_session_support`. For v1, checks agentCapabilities for
+/// sessionCapabilities.close.
 fn check_supports_session_close(response: &JsonRpcResponse) -> bool {
+    if let Some(supported) = v2_session_support(response) {
+        return supported;
+    }
+
     let caps = response
         .result
         .as_ref()
@@ -2469,6 +2717,26 @@ fn extract_session_id_from_message(message: &JsonRpcMessage) -> Option<String> {
         }
     }
     None
+}
+
+/// Returns the child sessionId that a `subagent_update` session update
+/// announces. The notification's own sessionId is the parent session.
+fn extract_announced_child_session_id(message: &JsonRpcMessage) -> Option<SessionId> {
+    let JsonRpcMessage::Notification(notification) = message else {
+        return None;
+    };
+
+    if notification.method != "session/update" {
+        return None;
+    }
+
+    let update = notification.params.as_ref()?.get("update")?;
+
+    if update.get("sessionUpdate")?.as_str()? != "subagent_update" {
+        return None;
+    }
+
+    update.get("sessionId")?.as_str().map(str::to_string)
 }
 
 fn extract_session_id_from_request(request: &JsonRpcRequest) -> Option<String> {
@@ -2544,6 +2812,7 @@ mod tests {
             env: HashMap::new(),
             cwd: ".".to_string(),
             wsl_distro: None,
+            protocol_version: 1,
         }
     }
 
@@ -3554,6 +3823,214 @@ mod tests {
     fn test_supports_session_close_empty_capabilities() {
         let response = make_init_response(json!({}));
         assert!(!check_supports_session_close(&response));
+    }
+
+    // ============================================================================
+    // ACP v2 Tests
+    // ============================================================================
+
+    fn make_v2_init_response(capabilities: Value) -> JsonRpcResponse {
+        JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Value::Number(serde_json::Number::from(0)),
+            result: Some(json!({
+                "protocolVersion": 2,
+                "info": { "name": "agent", "version": "1.0.0" },
+                "capabilities": capabilities,
+            })),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn test_v2_session_capabilities_imply_resume_and_close() {
+        // The session capabilities that claude-agent-acp 0.114.0 advertises on v2.
+        let response = make_v2_init_response(json!({
+            "session": {
+                "prompt": { "image": {}, "embeddedContext": {} },
+                "mcp": { "stdio": {}, "http": {}, "acp": {} },
+                "delete": {},
+                "fork": {},
+                "additionalDirectories": {}
+            }
+        }));
+        let capabilities = AgentCapabilities::from_response(&response);
+        assert!(capabilities.supports_resuming);
+        assert!(capabilities.supports_session_close);
+
+        // `session: {}` alone requires the baseline methods too.
+        let response = make_v2_init_response(json!({ "session": {} }));
+        assert!(check_supports_resuming(&response));
+        assert!(check_supports_session_close(&response));
+    }
+
+    #[test]
+    fn test_v2_without_session_capabilities_supports_neither() {
+        let response = make_v2_init_response(json!({}));
+        assert!(!check_supports_resuming(&response));
+        assert!(!check_supports_session_close(&response));
+
+        let response = make_v2_init_response(json!({ "session": null }));
+        assert!(!check_supports_resuming(&response));
+        assert!(!check_supports_session_close(&response));
+    }
+
+    #[test]
+    fn test_v2_response_ignores_v1_capability_fields() {
+        // A v2 response is read by v2 rules, even if it carries v1 field names.
+        let response = JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Value::Number(serde_json::Number::from(0)),
+            result: Some(json!({
+                "protocolVersion": 2,
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "sessionCapabilities": { "resume": {}, "close": {} }
+                }
+            })),
+            error: None,
+        };
+        assert!(!check_supports_resuming(&response));
+        assert!(!check_supports_session_close(&response));
+    }
+
+    #[test]
+    fn test_spawn_options_default_to_protocol_version_1() {
+        let opts: TidewaveSpawnOptions =
+            serde_json::from_value(json!({ "command": "agent", "env": {}, "cwd": "/app" }))
+                .unwrap();
+        assert_eq!(opts.protocol_version, 1);
+        assert_eq!(opts.process_key(), "agent:/app:v1");
+
+        let opts: TidewaveSpawnOptions = serde_json::from_value(
+            json!({ "command": "agent", "env": {}, "cwd": "/app", "protocol_version": 2 }),
+        )
+        .unwrap();
+        assert_eq!(opts.process_key(), "agent:/app:v2");
+    }
+
+    #[test]
+    fn test_requested_protocol_version() {
+        let request = |params: Option<Value>| JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::Number(serde_json::Number::from(0)),
+            method: "initialize".to_string(),
+            params,
+        };
+
+        assert_eq!(
+            requested_protocol_version(&request(Some(json!({ "protocolVersion": 2 })))),
+            Some(2)
+        );
+        assert_eq!(requested_protocol_version(&request(Some(json!({})))), None);
+        assert_eq!(requested_protocol_version(&request(None)), None);
+    }
+
+    fn subagent_update(parent: &str, child: &str) -> JsonRpcMessage {
+        JsonRpcMessage::Notification(JsonRpcNotification {
+            jsonrpc: "2.0".to_string(),
+            method: "session/update".to_string(),
+            params: Some(json!({
+                "sessionId": parent,
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": child,
+                    "title": "Explore"
+                }
+            })),
+        })
+    }
+
+    #[test]
+    fn test_extract_announced_child_session_id() {
+        assert_eq!(
+            extract_announced_child_session_id(&subagent_update("sess_root", "sess_child")),
+            Some("sess_child".to_string())
+        );
+
+        let other_update = JsonRpcMessage::Notification(JsonRpcNotification {
+            jsonrpc: "2.0".to_string(),
+            method: "session/update".to_string(),
+            params: Some(json!({
+                "sessionId": "sess_root",
+                "update": { "sessionUpdate": "agent_message_chunk", "sessionId": "sess_x" }
+            })),
+        });
+        assert_eq!(extract_announced_child_session_id(&other_update), None);
+    }
+
+    #[tokio::test]
+    async fn test_child_sessions_resolve_to_root_and_are_removed_with_it() {
+        let process_state = ProcessState::new("test_key".to_string(), test_spawn_opts());
+        process_state
+            .insert_session(
+                "sess_root".to_string(),
+                Arc::new(create_test_session()),
+                None,
+            )
+            .await;
+
+        process_state
+            .register_child_session("sess_child".to_string(), "sess_root")
+            .await;
+        // A grandchild is announced by the child, and still maps to the root.
+        process_state
+            .register_child_session("sess_grandchild".to_string(), "sess_child")
+            .await;
+        // A child announced by an unknown session is ignored.
+        process_state
+            .register_child_session("sess_orphan".to_string(), "sess_unknown")
+            .await;
+
+        assert_eq!(
+            process_state.root_session_id("sess_child").await,
+            "sess_root"
+        );
+        assert_eq!(
+            process_state.root_session_id("sess_grandchild").await,
+            "sess_root"
+        );
+        assert_eq!(
+            process_state.root_session_id("sess_orphan").await,
+            "sess_orphan"
+        );
+        assert_eq!(
+            process_state.root_session_id("sess_root").await,
+            "sess_root"
+        );
+
+        process_state
+            .pending_agent_requests
+            .insert(json!(7), "sess_root".to_string());
+
+        process_state.remove_session("sess_root").await;
+
+        assert_eq!(
+            process_state.root_session_id("sess_child").await,
+            "sess_child"
+        );
+        assert!(process_state.child_sessions.read().await.is_empty());
+        assert!(process_state.pending_agent_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_root_session_is_never_registered_as_child() {
+        let process_state = ProcessState::new("test_key".to_string(), test_spawn_opts());
+        for session_id in ["sess_a", "sess_b"] {
+            process_state
+                .insert_session(
+                    session_id.to_string(),
+                    Arc::new(create_test_session()),
+                    None,
+                )
+                .await;
+        }
+
+        process_state
+            .register_child_session("sess_b".to_string(), "sess_a")
+            .await;
+
+        assert_eq!(process_state.root_session_id("sess_b").await, "sess_b");
     }
 
     #[test]
