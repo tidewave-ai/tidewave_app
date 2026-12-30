@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.0 (2026-12-30)
+
+* Support ACP protocol version 2
+* Flush exclusive writes before responding
+
 ## v1.2.1 (2026-12-05)
 
 * Notarize and staple macOS DMGs
